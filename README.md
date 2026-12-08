@@ -73,8 +73,35 @@ and each run records its parameters in `manifest_v1.1.json`.
 | `--spoof-mag` | `4 8` | Hidden slowdown range during spoofing (s) |
 | `--freeze-mag` | `8 15` | Upstream blocking delay range during ransomware freeze (s) |
 | `--maint-offset` | `5 10` | Offset of maintenance test runs (s) |
+| `--benign-rate` | `0` (off) | Non-attack slow cycles per production hour; `2.0` = rate seen on the Future Factories line |
+| `--benign-lognorm` | `3.0 1.0` | Lognormal mu and sigma of the extra duration of a slow cycle (s); median about 18 s |
+| `--benign-range` | `3 600` | Truncation of that extra duration (s) |
 
 Example: `python scripts/generate_v1_1.py --seeds 7 --noise-sd 4 --out build/noisy`
+
+### Non-attack slow cycles (`--benign-rate`)
+
+Real lines slow down without being attacked. With `--benign-rate R > 0`, the
+generator adds about R slow cycles per production hour, outside attack windows:
+each slows one random stage by an extra duration E for one cycle of that stage,
+and the resource columns respond as they do to any real delay. The data files
+gain a `benign_disturbance` column (1 = slow cycle; `attack_flag` stays 0), and
+`benign_events_v1.1.csv` lists every slow cycle. Slow cycles have their own
+random stream, so noise, resources and attacks stay identical to a run without
+them, and `--benign-rate 0` (the default) reproduces v1.1 byte for byte.
+
+The defaults for E were fitted to the 28 slow cycles (3 s or more above the
+median cycle time) in the unlabelled cycles of the Future Factories analog
+dataset (Harik et al., arXiv:2401.15544, CC BY-SA 4.0), where they occurred at
+2.0 per production hour. Only fitted parameters are stored here, not the data.
+Mapping a whole-cell slow cycle onto one stage is a modelling assumption.
+
+`python scripts/benign_check.py <run without> <run with> out.csv` scores the
+reference detectors on both runs:
+
+    python scripts/generate_v1_1.py --out build/v1.1
+    python scripts/generate_v1_1.py --benign-rate 2.0 --out build/v1.1-benign
+    python scripts/benign_check.py build/v1.1 build/v1.1-benign build/benign_check.csv
 
 With the pinned versions in `requirements.txt` (Python 3.11), the six v1.1
 files are byte-identical to the Zenodo files (compare with the

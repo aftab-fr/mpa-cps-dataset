@@ -41,7 +41,7 @@ import numpy as np
 import pandas as pd
 from scipy.signal import lfilter
 
-VERSION = "1.1.1"
+VERSION = "1.2.0"
 
 STAGES = ["P1_Stamping", "P2_Welding", "P3_Assembly",
           "P4_Testing", "P5_Painting", "P6_Packaging"]
@@ -82,6 +82,16 @@ NOISE_SD, NOISE_PHI = 2.0, 0.6       # process noise: AR(1), marginal sd 2 s (v1
 DDOS_MAG, SPOOF_MAG, FREEZE_MAG = (4.0, 10.0), (4.0, 8.0), (8.0, 15.0)
 MAINT_OFFSET = (5.0, 10.0)
 LATENT_SD, LATENT_PHI = 0.05, 0.995  # slow drift of resource utilisation
+
+# Optional non-attack slow cycles (off by default, so the defaults reproduce v1.1 byte for byte).
+# Each event slows one random stage by an excess E for one cycle of that stage, outside attack
+# windows. E follows a lognormal truncated to [lo, hi]. The default size distribution was fitted to
+# the 28 slow cycles (excess >= 3 s) of the unlabelled cycles of the Future Factories analog
+# dataset (Harik et al., arXiv:2401.15544): log-mean 3.0, log-sd 1.0 (median about 18 s);
+# the observed rate there was 2.0 events per production hour (use --benign-rate 2.0).
+BENIGN_RATE = 0.0                    # events per production hour
+BENIGN_LOGNORM = (3.0, 1.0)          # (mu, sigma) of log(excess in s)
+BENIGN_RANGE = (3.0, 600.0)          # truncation of the excess (s)
 
 EVENT_PLAN = ["DDoS_Delay"] * 4 + ["Sensor_Spoofing"] * 4 + ["Ransomware_Freeze"] * 3
 DURATION_MIN = {"DDoS_Delay": (15, 45), "Sensor_Spoofing": (20, 60), "Ransomware_Freeze": (60, 150)}
@@ -213,6 +223,16 @@ def ddos_envelope(n, magnitude, seed):
 # ─────────────────────────────────────────────────────────────────────
 #  Scenario generation
 # ─────────────────────────────────────────────────────────────────────
+def _lognorm_cdf(x, mu, sd):
+    from scipy.stats import norm
+    return norm.cdf((np.log(x) - mu) / sd)
+
+
+def _lognorm_ppf(u, mu, sd):
+    from scipy.stats import norm
+    return np.exp(mu + sd * norm.ppf(u))
+
+
 def generate(seed: int, topology: str, cal: pd.DataFrame):
     rng = np.random.default_rng(seed)
     rng_noise, rng_events, rng_res, rng_maint = rng.spawn(4)
@@ -283,6 +303,29 @@ def generate(seed: int, topology: str, cal: pd.DataFrame):
             injected[sl], phase[sl] = block, "active"
     x_rep[stopped] = np.nan
 
+    # Optional non-attack slow cycles (own random stream, so attacks and noise do not change)
+    benign = np.zeros(n, dtype=np.int8)
+    benign_rows = []
+    if BENIGN_RATE > 0:
+        rng_benign = np.random.default_rng([seed, 7919])
+        free = prod & (attack_type == "Normal")
+        cand = np.flatnonzero(free)
+        n_ev = int(rng_benign.poisson(BENIGN_RATE * free.sum() / 3600.0))
+        mu, sd = BENIGN_LOGNORM
+        lo_u, hi_u = (_lognorm_cdf(v, mu, sd) for v in BENIGN_RANGE)
+        for k, s0 in enumerate(np.sort(rng_benign.choice(cand, n_ev, replace=False)), start=1):
+            j = int(rng_benign.integers(N_STAGES))
+            excess = float(_lognorm_ppf(rng_benign.uniform(lo_u, hi_u), mu, sd))
+            length = int(round(baseline[s0, j]))                  # one cycle of the slowed stage
+            rows = np.arange(s0, min(s0 + length, n))
+            rows = rows[free[rows]]                               # stop at breaks and attack windows
+            x_true[rows, j] += excess
+            x_rep[rows, j] += excess
+            benign[rows] = 1
+            benign_rows.append({"scenario": f"{topology}_seed{seed}", "benign_id": f"S{seed}-B{k:03d}",
+                                "start": cal["timestamp"].iat[rows[0]], "end": cal["timestamp"].iat[rows[-1]],
+                                "duration_s": len(rows), "stage": STAGES[j], "excess_s": round(excess, 2)})
+
     # Resource occupancy, driven by shift load and true stage delay
     load = np.zeros(n)
     for s_name, p in SHIFT_LOAD.items():
@@ -318,6 +361,9 @@ def generate(seed: int, topology: str, cal: pd.DataFrame):
     df["attack_phase"] = phase
     df["injected_delay_s"] = np.round(injected, 3)
     df["true_x_spoofed"] = np.round(true_spoofed, 3)
+    if BENIGN_RATE > 0:
+        df["benign_disturbance"] = benign          # 1 = non-attack slow cycle (attack_flag stays 0)
+    generate.benign_rows = benign_rows
 
     ev_rows = []
     for ev in events:
@@ -336,6 +382,7 @@ def generate(seed: int, topology: str, cal: pd.DataFrame):
 
 def main():
     global NOISE_SD, NOISE_PHI, DDOS_MAG, SPOOF_MAG, FREEZE_MAG, MAINT_OFFSET
+    global BENIGN_RATE, BENIGN_LOGNORM, BENIGN_RANGE
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default=str(Path(__file__).resolve().parents[1] / "build" / "v1.1"))
     ap.add_argument("--seeds", type=int, nargs="+", default=[1, 2, 3])
@@ -350,7 +397,16 @@ def main():
     ap.add_argument("--spoof-mag", type=float, nargs=2, metavar=("LO", "HI"), default=list(SPOOF_MAG))
     ap.add_argument("--freeze-mag", type=float, nargs=2, metavar=("LO", "HI"), default=list(FREEZE_MAG))
     ap.add_argument("--maint-offset", type=float, nargs=2, metavar=("LO", "HI"), default=list(MAINT_OFFSET))
+    ap.add_argument("--benign-rate", type=float, default=BENIGN_RATE,
+                    help="non-attack slow cycles per production hour (0 = off; 2.0 = Future Factories line)")
+    ap.add_argument("--benign-lognorm", type=float, nargs=2, metavar=("MU", "SIGMA"), default=list(BENIGN_LOGNORM),
+                    help="lognormal parameters of the excess duration of a slow cycle (s)")
+    ap.add_argument("--benign-range", type=float, nargs=2, metavar=("LO", "HI"), default=list(BENIGN_RANGE),
+                    help="truncation of the excess duration (s)")
     args = ap.parse_args()
+    BENIGN_RATE, BENIGN_LOGNORM, BENIGN_RANGE = args.benign_rate, tuple(args.benign_lognorm), tuple(args.benign_range)
+    if BENIGN_RATE < 0 or not 0 < BENIGN_RANGE[0] < BENIGN_RANGE[1]:
+        ap.error("--benign-rate must be >= 0 and --benign-range must satisfy 0 < LO < HI")
     NOISE_SD, NOISE_PHI = args.noise_sd, args.noise_phi
     SHIFT_FACTOR.update(zip(SHIFT_FACTOR, args.shift_factors))
     SHIFT_LOAD.update(zip(SHIFT_LOAD, args.shift_loads))
@@ -361,7 +417,7 @@ def main():
     (out / "mpa_matrices").mkdir(exist_ok=True)
 
     cal = build_calendar()
-    all_events, manifest = [], {"version": VERSION, "scenarios": []}
+    all_events, all_benign, manifest = [], [], {"version": VERSION, "scenarios": []}
     for topology, edges in TOPOLOGIES.items():
         mats = mpa_matrices(edges)
         np.save(out / "mpa_matrices" / f"A_{topology}.npy", mats["A"])
@@ -377,11 +433,17 @@ def main():
             fn = out / "data" / f"mpa_cps_v1.1_{name}.csv.gz"
             df.to_csv(fn, index=False, compression={"method": "gzip", "compresslevel": 6, "mtime": 0})
             all_events += ev
-            manifest["scenarios"].append({
-                "scenario": name, "topology": topology, "seed": seed, "file": f"data/{fn.name}",
-                "rows": len(df), "attack_rows": int(df["attack_flag"].sum()),
-                "production_rows": int(df["is_working"].sum()), "events": len(ev)})
+            entry = {"scenario": name, "topology": topology, "seed": seed, "file": f"data/{fn.name}",
+                     "rows": len(df), "attack_rows": int(df["attack_flag"].sum()),
+                     "production_rows": int(df["is_working"].sum()), "events": len(ev)}
+            if BENIGN_RATE > 0:
+                all_benign += generate.benign_rows
+                entry["benign_events"] = len(generate.benign_rows)
+                entry["benign_rows"] = int(df["benign_disturbance"].sum())
+            manifest["scenarios"].append(entry)
     pd.DataFrame(all_events).to_csv(out / "events_v1.1.csv", index=False)
+    if BENIGN_RATE > 0:
+        pd.DataFrame(all_benign).to_csv(out / "benign_events_v1.1.csv", index=False)
     manifest["parameters"] = {
         "start": str(START), "days": N_DAYS, "sampling_hz": 1, "stages": STAGES, "base_durations_s": BASE.tolist(),
         "shift_factor": SHIFT_FACTOR, "shift_load": SHIFT_LOAD, "breaks": {k: f"{h:02d}:{m:02d}+{BREAK_MIN}min" for k, (h, m) in BREAKS.items()},
@@ -391,6 +453,11 @@ def main():
         "maintenance_offset_s": MAINT_OFFSET,
         "resources": RESOURCES, "event_plan": EVENT_PLAN, "duration_min": DURATION_MIN,
         "topologies": {k: [[STAGES[a], STAGES[b], w] for a, b, w in v] for k, v in TOPOLOGIES.items()}}
+    if BENIGN_RATE > 0:
+        manifest["parameters"]["benign_disturbances"] = {
+            "rate_per_production_hour": BENIGN_RATE, "excess_lognormal_mu_sigma": BENIGN_LOGNORM,
+            "excess_range_s": BENIGN_RANGE, "duration": "one cycle of the slowed stage",
+            "source_of_defaults": "Future Factories analog dataset, unlabelled cycles (arXiv:2401.15544)"}
     (out / "manifest_v1.1.json").write_text(json.dumps(manifest, indent=2, default=str))
     print("done")
 
